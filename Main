@@ -1,0 +1,752 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+# PPO for LunarLander-v3 (Gymnasium) — based on your working code
+# Adds:
+# 1) Raw evaluation episode returns (not just mean)
+# 2) True training episode returns (already tracked inside rollouts)
+# 3) Optional rendering at chosen PPO updates
+# 4) Weight-change diagnostic to confirm the policy is actually updating
+#
+# This is an “improved” version that should still run normally because it keeps
+# your original PPO/GAE/update structure and only adds logging/eval/render. :contentReference[oaicite:0]{index=0}
+
+import time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributions import Categorical
+from torch.utils.data import TensorDataset, DataLoader
+import matplotlib.pyplot as plt
+import gymnasium as gym
+
+
+# -----------------------------
+# Actor-Critic model (discrete)
+# -----------------------------
+class ActorCritic(nn.Module):
+    def __init__(self, obs_dim: int, n_actions: int, hidden_dim: int = 128):
+        super().__init__()
+        self.shared = nn.Sequential(
+            nn.Linear(obs_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+        )
+        self.actor = nn.Linear(hidden_dim, n_actions)  # logits
+        self.critic = nn.Linear(hidden_dim, 1)         # value
+
+    def forward(self, x):
+        z = self.shared(x)
+        logits = self.actor(z)
+        value = self.critic(z).squeeze(-1)
+        return logits, value
+
+
+# -----------------------------
+# Rollout collection (step-based)
+# + episode return/length tracking
+# -----------------------------
+@torch.no_grad()
+def collect_rollout_steps(env, agent, n_steps: int, device="cpu"):
+    agent.train()
+
+    states, actions, logps, values = [], [], [], []
+    rewards, dones = [], []
+
+    # episode tracking inside the rollout buffer
+    ep_returns, ep_lengths = [], []
+    ep_ret, ep_len = 0.0, 0
+
+    obs, _ = env.reset()
+    for _ in range(n_steps):
+        s = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+        logits, v = agent(s)
+        dist = Categorical(logits=logits)
+        a = dist.sample()
+        logp = dist.log_prob(a)
+
+        next_obs, r, terminated, truncated, _ = env.step(a.item())
+        done = terminated or truncated
+
+        states.append(s.squeeze(0).cpu())
+        actions.append(a.cpu())
+        logps.append(logp.cpu())
+        values.append(v.cpu())
+        rewards.append(float(r))
+        dones.append(float(done))
+
+        ep_ret += float(r)
+        ep_len += 1
+
+        obs = next_obs
+        if done:
+            ep_returns.append(ep_ret)
+            ep_lengths.append(ep_len)
+            ep_ret, ep_len = 0.0, 0
+            obs, _ = env.reset()
+
+    # bootstrap value at last obs
+    s_last = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+    _, v_last = agent(s_last)
+    last_value = float(v_last.item())
+
+    return (
+        torch.stack(states),                     # [T, obs_dim]
+        torch.cat(actions),                      # [T]
+        torch.cat(logps),                        # [T]
+        torch.cat(values),                       # [T]
+        torch.tensor(rewards, dtype=torch.float32),
+        torch.tensor(dones, dtype=torch.float32),
+        last_value,
+        ep_returns,                              # list[float]
+        ep_lengths                               # list[int]
+    )
+
+
+# -----------------------------
+# GAE-Lambda
+# -----------------------------
+def compute_gae(rewards, dones, values, last_value, gamma=0.99, lam=0.95):
+    T = rewards.shape[0]
+    advantages = torch.zeros(T, dtype=torch.float32)
+    gae = 0.0
+
+    for t in reversed(range(T)):
+        nonterminal = 1.0 - dones[t].item()
+        v_next = last_value if t == T - 1 else values[t + 1].item()
+        delta = rewards[t].item() + gamma * v_next * nonterminal - values[t].item()
+        gae = delta + gamma * lam * nonterminal * gae
+        advantages[t] = gae
+
+    returns = advantages + values
+    return advantages, returns
+
+
+# -----------------------------
+# PPO update (returns metrics)
+# -----------------------------
+def ppo_update(
+    agent, optimizer,
+    states, actions, logp_old,
+    advantages, returns,
+    clip_eps=0.2,
+    value_coef=0.5,
+    entropy_coef=0.01,
+    ppo_epochs=4,
+    minibatch_size=128,
+    max_grad_norm=0.5,
+    device="cpu"
+):
+    agent.train()
+
+    states = states.to(device)
+    actions = actions.to(device)
+    logp_old = logp_old.to(device)
+    advantages = advantages.to(device)
+    returns = returns.to(device)
+
+    # normalize advantages (standard PPO practice)
+    adv_mean = advantages.mean()
+    adv_std = advantages.std()
+    advantages = (advantages - adv_mean) / (adv_std + 1e-8)
+
+    dataset = TensorDataset(states, actions, logp_old, advantages, returns)
+    loader = DataLoader(dataset, batch_size=minibatch_size, shuffle=True, drop_last=True)
+
+    policy_losses, value_losses, entropies, approx_kls, clipfracs = [], [], [], [], []
+
+    for _ in range(ppo_epochs):
+        for s_b, a_b, logp_old_b, adv_b, ret_b in loader:
+            logits_b, v_b = agent(s_b)
+            dist = Categorical(logits=logits_b)
+            logp_new = dist.log_prob(a_b)
+            entropy = dist.entropy().mean()
+
+            ratio = torch.exp(logp_new - logp_old_b)
+            surr1 = ratio * adv_b
+            surr2 = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * adv_b
+            policy_loss = -torch.min(surr1, surr2).mean()
+
+            value_loss = F.smooth_l1_loss(v_b, ret_b, reduction="mean")
+
+            # diagnostics
+            approx_kl = (logp_old_b - logp_new).mean()
+            clipfrac = (torch.abs(ratio - 1.0) > clip_eps).float().mean()
+
+            loss = policy_loss + value_coef * value_loss - entropy_coef * entropy
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)
+            optimizer.step()
+
+            policy_losses.append(policy_loss.item())
+            value_losses.append(value_loss.item())
+            entropies.append(entropy.item())
+            approx_kls.append(approx_kl.item())
+            clipfracs.append(clipfrac.item())
+
+    metrics = {
+        "policy_loss": float(np.mean(policy_losses)) if policy_losses else np.nan,
+        "value_loss": float(np.mean(value_losses)) if value_losses else np.nan,
+        "entropy": float(np.mean(entropies)) if entropies else np.nan,
+        "approx_kl": float(np.mean(approx_kls)) if approx_kls else np.nan,
+        "clipfrac": float(np.mean(clipfracs)) if clipfracs else np.nan,
+        "adv_mean_pre_norm": float(adv_mean.item()),
+        "adv_std_pre_norm": float(adv_std.item()),
+    }
+    return metrics
+
+
+# -----------------------------
+# Evaluation (greedy) — RAW episodes
+# -----------------------------
+@torch.no_grad()
+def evaluate_greedy_all(env, agent, episodes=5, device="cpu", seed_base=None):
+    """
+    Returns a list of episode returns (raw). If seed_base is not None,
+    resets with (seed_base + i) for deterministic, repeatable evaluation.
+    """
+    agent.eval()
+    rets = []
+    for i in range(episodes):
+        if seed_base is None:
+            obs, _ = env.reset()
+        else:
+            obs, _ = env.reset(seed=seed_base + i)
+
+        done = False
+        ep_ret = 0.0
+        while not done:
+            s = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+            logits, _ = agent(s)
+            a = torch.argmax(logits, dim=-1).item()
+            obs, r, terminated, truncated, _ = env.step(a)
+            done = terminated or truncated
+            ep_ret += float(r)
+        rets.append(ep_ret)
+    return rets
+
+
+@torch.no_grad()
+def evaluate_action_hist(env, agent, episodes=5, device="cpu", seed_base=None):
+    agent.eval()
+    counts = np.zeros(env.action_space.n, dtype=np.int64)
+    for i in range(episodes):
+        if seed_base is None:
+            obs, _ = env.reset()
+        else:
+            obs, _ = env.reset(seed=seed_base + i)
+
+        done = False
+        while not done:
+            s = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+            logits, _ = agent(s)
+            a = torch.argmax(logits, dim=-1).item()
+            counts[a] += 1
+            obs, _, terminated, truncated, _ = env.step(a)
+            done = terminated or truncated
+    return counts
+
+
+# -----------------------------
+# Render 1 greedy episode at checkpoints
+# -----------------------------
+@torch.no_grad()
+def render_greedy_episode(agent, device="cpu", seed=0, sleep=0.01):
+    env_vis = gym.make("LunarLander-v3", render_mode="human")
+    obs, _ = env_vis.reset(seed=seed)
+    done = False
+    ep_ret = 0.0
+
+    agent.eval()
+    while not done:
+        s = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+        logits, _ = agent(s)
+        a = torch.argmax(logits, dim=-1).item()
+        obs, r, terminated, truncated, _ = env_vis.step(a)
+        done = terminated or truncated
+        ep_ret += float(r)
+        if sleep:
+            time.sleep(sleep)
+
+    env_vis.close()
+    return ep_ret
+
+
+
+
+
+# -----------------------------
+# run_ppo(): end-to-end + history for plotting
+# -----------------------------
+def run_ppo(
+    env_train,
+    env_test,
+    total_updates=500,
+    rollout_steps=2048,
+    gamma=0.99,
+    lam=0.95,
+    clip_eps=0.15,
+    value_coef=0.5,
+    entropy_coef=0.01,
+    ppo_epochs=4,
+    minibatch_size=128,
+    lr=2e-4,
+    hidden_dim=128,
+    eval_every=10,
+    eval_episodes=20,
+    deterministic_eval=True,          # fixed seeds for eval so progress is comparable
+    eval_seed_base=12345,
+    render_updates=None,              # e.g. [10,20,50,100,150]
+    seed=0,
+    device=None
+):
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # seeding (best-effort)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    try:
+        env_train.reset(seed=seed)
+        env_test.reset(seed=seed + 1)
+        env_train.action_space.seed(seed)
+        env_test.action_space.seed(seed + 1)
+    except Exception:
+        pass
+
+    obs_dim = int(np.prod(env_train.observation_space.shape))
+    n_actions = env_train.action_space.n
+
+    agent = ActorCritic(obs_dim, n_actions, hidden_dim=hidden_dim).to(device)
+    optimizer = torch.optim.Adam(agent.parameters(), lr=lr, eps=1e-5)
+
+    history = {
+        "device": device,
+
+        # update-level training metric (NOT per-episode)
+        "train_rollout_return_sum_2048": [],
+
+        # true per-episode tracking (collected during rollouts)
+        "train_episode_returns": [],
+        "train_episode_lengths": [],
+
+        # PPO diagnostics
+        "policy_loss": [],
+        "value_loss": [],
+        "entropy": [],
+        "approx_kl": [],
+        "clipfrac": [],
+        "adv_mean_pre_norm": [],
+        "adv_std_pre_norm": [],
+        "param_delta": [],
+
+        # eval tracking
+        "eval_updates": [],
+        "eval_return_mean": [],
+        "eval_return_raw": [],          # list of lists
+        "eval_action_counts": [],       # histogram per eval point
+    }
+
+    render_updates = set(render_updates or [])
+
+    for u in range(total_updates):
+        (states, actions, logp_old, values_old,
+         rewards, dones, last_v,
+         ep_rets, ep_lens) = collect_rollout_steps(env_train, agent, rollout_steps, device=device)
+
+        advantages, returns = compute_gae(rewards, dones, values_old, last_v, gamma=gamma, lam=lam)
+
+        # weight-change diagnostic (confirms updates happen)
+        with torch.no_grad():
+            p0 = next(agent.parameters()).detach().clone()
+
+        metrics = ppo_update(
+            agent, optimizer,
+            states, actions, logp_old,
+            advantages, returns,
+            clip_eps=clip_eps,
+            value_coef=value_coef,
+            entropy_coef=entropy_coef,
+            ppo_epochs=ppo_epochs,
+            minibatch_size=minibatch_size,
+            device=device
+        )
+
+        with torch.no_grad():
+            p1 = next(agent.parameters()).detach()
+            delta = (p1 - p0).abs().mean().item()
+
+        history["param_delta"].append(delta)
+
+        history["train_rollout_return_sum_2048"].append(float(rewards.sum().item()))
+        history["train_episode_returns"].extend(ep_rets)
+        history["train_episode_lengths"].extend(ep_lens)
+
+        for k in ["policy_loss", "value_loss", "entropy", "approx_kl", "clipfrac",
+                  "adv_mean_pre_norm", "adv_std_pre_norm"]:
+            history[k].append(metrics[k])
+
+        if (u + 1) % eval_every == 0:
+            seed_base = eval_seed_base if deterministic_eval else None
+            raw = evaluate_greedy_all(env_test, agent, episodes=eval_episodes, device=device, seed_base=seed_base)
+            mean_test = float(np.mean(raw))
+
+            history["eval_updates"].append(u + 1)
+            history["eval_return_mean"].append(mean_test)
+            history["eval_return_raw"].append(raw)
+
+            counts = evaluate_action_hist(env_test, agent, episodes=eval_episodes, device=device, seed_base=seed_base)
+            history["eval_action_counts"].append(counts)
+
+            print(
+                f"Update {u+1:4d} | "
+                f"EvalReturns {[round(r,1) for r in raw]} | "
+                f"Mean {mean_test:7.2f} | "
+                f"KL {metrics['approx_kl']:7.4f} | "
+                f"ClipFrac {metrics['clipfrac']:6.3f} | "
+                f"ParamΔ {delta:.2e}"
+            )
+
+        if (u + 1) in render_updates:
+            print(f"[RENDER] Update {u+1}: playing 1 greedy episode...")
+            rret = render_greedy_episode(agent, device=device, seed=seed + 777, sleep=0.01)
+            print(f"[RENDER] Update {u+1}: return = {rret:.2f}")
+
+    return agent, history
+
+# -----------------------------
+# Main
+# -----------------------------
+if __name__ == "__main__":
+    env_train = gym.make("LunarLander-v3")
+    env_test = gym.make("LunarLander-v3")
+
+    agent, history = run_ppo(
+        env_train, env_test,
+        total_updates=500,
+        rollout_steps=2048,
+        eval_every=10,
+        eval_episodes=5,
+        hidden_dim=128,
+        lr=3e-4,
+        ppo_epochs=4,
+        minibatch_size=128,
+        deterministic_eval=True,      # comparable progress
+        eval_seed_base=12345,
+        render_updates=[10, 20, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500],
+        seed=0
+    )
+
+# =========================================================
+# 1) LEARNING CURVES (the ones you already showed)
+#    - training rollout reward per update (sum of rewards in 2048 steps)
+#    - evaluation greedy returns (raw scatter + mean line)
+#    - training episode returns (true per-episode)
+# =========================================================
+
+def plot_learning_curves(history, solved_threshold=200):
+    # 1) Training rollout reward per update (NOT per-episode)
+    if "train_rollout_return_sum_2048" in history:
+        y = np.asarray(history["train_rollout_return_sum_2048"], dtype=float)
+        x = np.arange(1, len(y) + 1)
+        plt.figure()
+        plt.plot(x, y)
+        plt.title("Training rollout reward per update")
+        plt.xlabel("PPO update")
+        plt.ylabel("Sum of rewards in 2048 steps")
+        plt.grid(True, alpha=0.3)
+        plt.show()
+
+    # 2) Evaluation greedy returns (raw; shows failures) + mean
+    if "eval_updates" in history and "eval_return_raw" in history:
+        eval_updates = np.asarray(history["eval_updates"], dtype=int)
+        eval_raw = history["eval_return_raw"]  # list of lists
+
+        xs, ys = [], []
+        for u, rets in zip(eval_updates, eval_raw):
+            for r in rets:
+                xs.append(u)
+                ys.append(r)
+
+        plt.figure()
+        plt.scatter(xs, ys, s=25, alpha=0.8)
+        if "eval_return_mean" in history:
+            plt.plot(eval_updates, history["eval_return_mean"], linestyle="--")
+        if solved_threshold is not None:
+            plt.axhline(solved_threshold, linestyle="--")
+        plt.title("Evaluation returns")
+        plt.xlabel("PPO update")
+        plt.ylabel("Greedy evaluation return")
+        plt.grid(True, alpha=0.3)
+        plt.show()
+
+    # 3) Training episode returns (true per-episode)
+    if "train_episode_returns" in history:
+        ep = np.asarray(history["train_episode_returns"], dtype=float)
+        x = np.arange(1, len(ep) + 1)
+        plt.figure()
+        plt.plot(x, ep)
+        plt.title("Training episode returns (true per-episode)")
+        plt.xlabel("Training episode index (across rollouts)")
+        plt.ylabel("Episode return (sampled policy)")
+        plt.grid(True, alpha=0.3)
+        plt.show()
+
+
+# =========================================================
+# 2) PPO DIAGNOSTICS (policy loss, value loss, clip fraction)
+# =========================================================
+def plot_ppo_diagnostics(history):
+    def _plot(key, title, ylabel):
+        if key not in history:
+            return
+        y = np.asarray(history[key], dtype=float)
+        x = np.arange(1, len(y) + 1)
+        plt.figure()
+        plt.plot(x, y)
+        plt.title(title)
+        plt.xlabel("PPO update")
+        plt.ylabel(ylabel)
+        plt.grid(True, alpha=0.3)
+        plt.show()
+
+    _plot("policy_loss", "Policy loss across updates", "Policy loss")
+    _plot("value_loss", "Value loss across updates", "Value loss")
+    _plot("clipfrac", "Clip fraction", "Clip fraction")
+    _plot("approx_kl", "Approx KL across updates", "Approx KL")
+    _plot("entropy", "Entropy across updates", "Entropy")
+
+
+# =========================================================
+# 3) HISTOGRAM: Distribution of mean reward per episode
+#    - Uses evaluation returns (greedy) by default because that matches “final policy”
+#    - Allows you to zoom the x-axis to show 200–300 clearly
+# =========================================================
+def plot_reward_histogram(history, use="eval", bins=30, xlim=None, title=None):
+    """
+    use="eval"  -> histogram over all greedy evaluation returns stored in history["eval_return_raw"]
+    use="train" -> histogram over training episode returns history["train_episode_returns"]
+    """
+    if use == "eval":
+        if "eval_return_raw" not in history:
+            raise ValueError("history has no eval_return_raw")
+        data = np.asarray([r for batch in history["eval_return_raw"] for r in batch], dtype=float)
+        if title is None:
+            title = "Distribution of Mean Reward per Episode (Greedy eval)"
+    elif use == "train":
+        if "train_episode_returns" not in history:
+            raise ValueError("history has no train_episode_returns")
+        data = np.asarray(history["train_episode_returns"], dtype=float)
+        if title is None:
+            title = "Distribution of Mean Reward per Episode (Training episodes)"
+    else:
+        raise ValueError("use must be 'eval' or 'train'")
+
+    plt.figure()
+    plt.hist(data, bins=bins)
+    plt.title(title)
+    plt.xlabel("Reward")
+    plt.ylabel("Frequency")
+    plt.grid(True, alpha=0.3)
+    if xlim is not None:
+        plt.xlim(*xlim)  # e.g. (200, 350) or (200, 300)
+    plt.show()
+
+    return data
+
+
+# =========================================================
+# 4) STATE–ACTION HEATMAPS (x-y position vs action)
+#    Works for LunarLander-v3:
+#      obs[0] = x position, obs[1] = y position
+#      action space: 0 idle, 1 left, 2 main, 3 right
+# =========================================================
+@torch.no_grad()
+def collect_xy_action_samples(env, agent, episodes=50, device="cpu", seed_base=0):
+    """
+    Runs greedy policy and records (x,y,action) samples across episodes.
+    Returns numpy arrays: xs, ys, acts
+    """
+    agent.eval()
+    xs, ys, acts = [], [], []
+
+    for i in range(episodes):
+        obs, _ = env.reset(seed=(seed_base + i) if seed_base is not None else None)
+        done = False
+        while not done:
+            x, y = float(obs[0]), float(obs[1])
+            s = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+            logits, _ = agent(s)
+            a = torch.argmax(logits, dim=-1).item()
+
+            xs.append(x); ys.append(y); acts.append(a)
+
+            obs, _, terminated, truncated, _ = env.step(a)
+            done = terminated or truncated
+
+    return np.asarray(xs), np.asarray(ys), np.asarray(acts)
+
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+def plot_state_action_heatmaps(
+    xs, ys, acts,
+    bins=60,
+    x_range=(-1.5, 1.5),
+    y_range=(0.0, 1.5),
+    cbar_location="right",        # "right" or "bottom"
+    cbar_pad=0.02,                # space between plots and colorbar
+    cbar_fraction=0.03,           # thickness (for right-side colorbar)
+    cbar_shrink=1.0               # shrink colorbar height/width
+):
+    """
+    Creates 4 heatmaps (one per action) with shared color scale.
+    Colorbar placement is controlled by cbar_location.
+    """
+
+    fig, axes = plt.subplots(1, 4, figsize=(16, 3), sharex=True, sharey=True)
+    titles = ["Action 0: Idle", "Action 1: Left engine", "Action 2: Main engine", "Action 3: Right engine"]
+
+    # Build histograms per action
+    Hs = []
+    for a in range(4):
+        mask = (acts == a)
+        H, _, _ = np.histogram2d(
+            xs[mask], ys[mask],
+            bins=bins,
+            range=[x_range, y_range]
+        )
+        Hs.append(H)
+
+    vmax = max(H.max() for H in Hs) if len(Hs) else 1.0
+
+    # Plot heatmaps
+    im = None
+    for a, ax in enumerate(axes):
+        H = Hs[a].T  # transpose so y is vertical axis
+        im = ax.imshow(
+            H,
+            origin="lower",
+            extent=[x_range[0], x_range[1], y_range[0], y_range[1]],
+            aspect="auto",
+            vmin=0,
+            vmax=vmax
+        )
+        ax.set_title(titles[a])
+        ax.set_xlabel("x position")
+        if a == 0:
+            ax.set_ylabel("y position")
+
+    # --- Colorbar placement (no tight_layout warning) ---
+    if cbar_location == "right":
+        # Use constrained_layout instead of tight_layout (avoids warning)
+        fig.set_constrained_layout(True)
+        cbar = fig.colorbar(
+            im,
+            ax=axes,
+            location="right",
+            pad=cbar_pad,
+            fraction=cbar_fraction,
+            shrink=cbar_shrink
+        )
+    elif cbar_location == "bottom":
+        fig.set_constrained_layout(True)
+        cbar = fig.colorbar(
+            im,
+            ax=axes,
+            location="bottom",
+            pad=0.25,               # typically larger for bottom
+            fraction=0.08,
+            shrink=0.9,
+            orientation="horizontal"
+        )
+    else:
+        raise ValueError("cbar_location must be 'right' or 'bottom'.")
+
+    cbar.set_label("Visitation count")
+    fig.suptitle("State–Action Heatmaps (x–y position, shared scale)")
+
+    plt.show()
+
+
+
+# 5) ONE-CALL WRAPPER: generate everything
+# =========================================================
+def make_all_results_plots(history, solved_threshold=200, hist_xlim=(200, 350)):
+    plot_learning_curves(history, solved_threshold=solved_threshold)
+    plot_ppo_diagnostics(history)
+    plot_reward_histogram(history, use="eval", bins=30, xlim=hist_xlim)
+
+
+# -------------------------
+# USAGE (after training):
+agent, history = run_ppo(env_test)
+make_all_results_plots(history, solved_threshold=200, hist_xlim=(200, 350))
+#
+# For heatmaps:
+xs, ys, acts = collect_xy_action_samples(env_test, agent, episodes=50, device=history["device"], seed_base=12345)
+plot_state_action_heatmaps(xs, ys, acts, bins=60)
+# -------------------------
+
+
+# -------------------------------------------------
+# Plotting function
+# -------------------------------------------------
+def plot_reward_distribution(
+    rewards,
+    bins=30,
+    color="tab:blue",
+    xlim=None,
+    xticks=None,
+    title="Distribution of Mean Reward per Episode (Greedy eval)"
+):
+    rewards = np.asarray(rewards)
+
+    plt.figure(figsize=(8, 4))
+
+    plt.hist(
+        rewards,
+        bins=bins,
+        color=color,
+        edgecolor="black",
+        alpha=0.9
+    )
+
+    plt.title(title)
+    plt.xlabel("Reward")
+    plt.ylabel("Frequency")
+
+    if xlim is not None:
+        plt.xlim(xlim)
+
+    if xticks is not None:
+        plt.xticks(xticks)
+
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+
+
+# -------------------------------------------------
+# Prepare data from PPO history
+# -------------------------------------------------
+# history["eval_return_raw"] is a list of lists
+# Flatten it into a single 1D array
+rewards = np.concatenate(history["eval_return_raw"])
+
+
+# -------------------------------------------------
+# Call the function (FULL distribution)
+# -------------------------------------------------
+plot_reward_distribution(
+    rewards,
+    bins=30,
+    color="tab:blue",
+    xticks=np.arange(-2000, 401, 400)
+)
+
